@@ -1,29 +1,45 @@
-// pi-read-utf8izer: Multi-encoding text decoder & NUL (U+0000) sanitizer extension for Pi (v0.4.0).
+// pi-read-utf8izer: Multi-encoding text decoder & NUL (U+0000) sanitizer extension for Pi (v0.5.0).
 //
 // 1. When `read` hits a non-UTF-8 text file (UTF-32LE/BE, UTF-16LE/BE with or without BOM,
 //    GB18030/GBK/GB2312, Big5, Shift_JIS, EUC-JP, EUC-KR, Windows-1252), detects and
 //    re-decodes raw bytes cleanly into UTF-8 using zero external dependencies.
-// 2. Strips U+0000 from any `tool_result` text block (`bash`, `rtk read`, binary output, etc.)
-//    so NUL characters never enter the session transcript or trigger HTTP 400 errors.
-// 3. As a final safety net in `context`, strips lingering U+0000 from older resumed sessions
-//    right before sending messages to the LLM provider (no-op when clean to preserve cache).
+// 2. Strips U+0000 from any `tool_result` text block and `structuredContent` (`bash`, `rtk read`,
+//    MCP tools, binary output, etc.) so NUL characters never enter the session transcript.
+// 3. As a final safety net in `context_with_system`, strips lingering U+0000 across all Pi message
+//    roles (including `system`, `bashExecution`, `branchSummary`, `compactionSummary`, and toolCall
+//    arguments) right before sending to the LLM provider (no-op when clean to preserve cache).
 // 4. Configurable via `~/.pi/agent/pi-read-utf8izer.json` and `/utf8izer` slash command.
 
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { open as fsOpen } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const MAX_LINES = 2000;
 const MAX_BYTES = 50 * 1024;
 const MAX_DECODE_FILE_BYTES = 20 * 1024 * 1024; // 20 MiB cap for whole-file re-decode
-const DETECT_SAMPLE_BYTES = 16 * 1024; // 16 KiB prefix sample for heuristic detection
+const DETECT_SAMPLE_BYTES = 16 * 1024; // 16 KiB window for heuristic detection
+const ASCII_SCAN_CHUNK_BYTES = 64 * 1024; // 64 KiB chunk size when seeking past pure-ASCII headers
 const CONFIG_FILE_NAME = "pi-read-utf8izer.json";
 
 export interface SanitizerConfig {
 	decodeNonUtf8: boolean;
 	stripNul: boolean;
+}
+
+export interface ReadTruncationMetadata {
+	truncated: boolean;
+	truncatedBy: "lines" | "bytes" | null;
+	totalLines: number;
+	totalBytes: number;
+	outputLines: number;
+	outputBytes: number;
+	lastLinePartial: boolean;
+	firstLineExceedsLimit: boolean;
+	maxLines: number;
+	maxBytes: number;
 }
 
 const DEFAULT_CONFIG: SanitizerConfig = {
@@ -38,39 +54,60 @@ export function getConfigPath(): string {
 
 let cachedConfigPath = "";
 let cachedConfigMtime = -1;
+let cachedConfigSize = -1;
 let cachedConfig: SanitizerConfig = { ...DEFAULT_CONFIG };
+let cachedExtraFields: Record<string, unknown> = {};
 let lastWarnedError = "";
 
-function normalizeConfig(raw: unknown): SanitizerConfig {
+function parseConfigObject(raw: unknown): { config: SanitizerConfig; extra: Record<string, unknown> } {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-		return { ...DEFAULT_CONFIG };
+		return { config: { ...DEFAULT_CONFIG }, extra: {} };
 	}
 	const obj = raw as Record<string, unknown>;
+	const extra: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(obj)) {
+		if (k !== "decodeNonUtf8" && k !== "stripNul") {
+			extra[k] = v;
+		}
+	}
 	return {
-		decodeNonUtf8: typeof obj.decodeNonUtf8 === "boolean" ? obj.decodeNonUtf8 : DEFAULT_CONFIG.decodeNonUtf8,
-		stripNul: typeof obj.stripNul === "boolean" ? obj.stripNul : DEFAULT_CONFIG.stripNul,
+		config: {
+			decodeNonUtf8: typeof obj.decodeNonUtf8 === "boolean" ? obj.decodeNonUtf8 : DEFAULT_CONFIG.decodeNonUtf8,
+			stripNul: typeof obj.stripNul === "boolean" ? obj.stripNul : DEFAULT_CONFIG.stripNul,
+		},
+		extra,
 	};
 }
 
 export function loadConfig(forceReload = false, configPath = getConfigPath()): SanitizerConfig {
 	try {
 		const stats = statSync(configPath);
-		if (!forceReload && cachedConfigPath === configPath && cachedConfigMtime === stats.mtimeMs) {
+		if (
+			!forceReload &&
+			cachedConfigPath === configPath &&
+			cachedConfigMtime === stats.mtimeMs &&
+			cachedConfigSize === stats.size
+		) {
 			return cachedConfig;
 		}
 		const rawText = readFileSync(configPath, "utf8");
 		const parsed = JSON.parse(rawText);
-		cachedConfig = normalizeConfig(parsed);
+		const { config, extra } = parseConfigObject(parsed);
+		cachedConfig = config;
+		cachedExtraFields = extra;
 		cachedConfigPath = configPath;
 		cachedConfigMtime = stats.mtimeMs;
+		cachedConfigSize = stats.size;
 		lastWarnedError = "";
 		return cachedConfig;
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException)?.code;
 		if (code === "ENOENT") {
 			cachedConfig = { ...DEFAULT_CONFIG };
+			cachedExtraFields = {};
 			cachedConfigPath = configPath;
 			cachedConfigMtime = -1;
+			cachedConfigSize = -1;
 			lastWarnedError = "";
 			return cachedConfig;
 		}
@@ -84,13 +121,46 @@ export function loadConfig(forceReload = false, configPath = getConfigPath()): S
 }
 
 export function saveConfig(config: SanitizerConfig, configPath = getConfigPath()): SanitizerConfig {
-	const normalized = normalizeConfig(config);
-	mkdirSync(path.dirname(configPath), { recursive: true });
-	writeFileSync(configPath, `${JSON.stringify(normalized, null, 2)}\n`, "utf8");
+	// Read existing extra fields (such as `$schema`) before writing so they are never lost.
+	let extra = cachedConfigPath === configPath ? { ...cachedExtraFields } : {};
+	try {
+		if (existsSync(configPath)) {
+			const existing = JSON.parse(readFileSync(configPath, "utf8"));
+			extra = parseConfigObject(existing).extra;
+		}
+	} catch {
+		// Ignore malformed existing file when overwriting with valid config
+	}
+
+	const normalized = parseConfigObject(config).config;
+	const merged = {
+		...extra,
+		decodeNonUtf8: normalized.decodeNonUtf8,
+		stripNul: normalized.stripNul,
+	};
+	const serialized = `${JSON.stringify(merged, null, 2)}\n`;
+
+	const dir = path.dirname(configPath);
+	mkdirSync(dir, { recursive: true });
+	const tmpPath = `${configPath}.${process.pid}.${Date.now()}.tmp`;
+	try {
+		writeFileSync(tmpPath, serialized, "utf8");
+		renameSync(tmpPath, configPath);
+	} catch {
+		try {
+			rmSync(tmpPath, { force: true });
+		} catch {
+			// Ignore temp cleanup failure
+		}
+		writeFileSync(configPath, serialized, "utf8");
+	}
+
 	const stats = statSync(configPath);
 	cachedConfig = normalized;
+	cachedExtraFields = extra;
 	cachedConfigPath = configPath;
 	cachedConfigMtime = stats.mtimeMs;
+	cachedConfigSize = stats.size;
 	lastWarnedError = "";
 	return normalized;
 }
@@ -214,23 +284,42 @@ function looksLikeKnownBinary(buf: Uint8Array): boolean {
 	return false;
 }
 
+/**
+ * Control characters that legitimately appear in logs/reports:
+ * - 0x09 (\t), 0x0A (\n), 0x0D (\r)
+ * - 0x0B (\v), 0x0C (\f), 0x1B (ANSI ESC in colored terminal logs)
+ */
+function isAllowedTextControl(cp: number): boolean {
+	return cp === 0x09 || cp === 0x0a || cp === 0x0d || cp === 0x0b || cp === 0x0c || cp === 0x1b;
+}
+
 function isBadControlCodePoint(cp: number): boolean {
 	if (cp === 0x00 || cp === 0x7f) return true;
-	if (cp < 0x20 && cp !== 0x09 && cp !== 0x0a && cp !== 0x0d) return true;
+	if (cp < 0x20 && !isAllowedTextControl(cp)) return true;
 	// C1 control characters
 	if (cp >= 0x80 && cp <= 0x9f) return true;
 	return false;
 }
 
+function isWithinAllowedControlBudget(badControl: number, total: number): boolean {
+	if (badControl === 0) return true;
+	if (total < 500) return false;
+	return badControl / total <= 0.002;
+}
+
 function isReasonableTextCodePoint(cp: number): boolean {
-	if (cp === 0x09 || cp === 0x0a || cp === 0x0d) return true;
+	if (isAllowedTextControl(cp)) return true;
 	if (cp >= 0x20 && cp <= 0x7e) return true; // ASCII printable
 	if (cp >= 0x00a0 && cp <= 0x024f) return true; // Latin-1 / Extended
-	if (cp >= 0x2000 && cp <= 0x206f) return true; // General punctuation
+	if (cp === 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0xfeff) return true; // ZWJ, Variation Selectors, BOM
+	if (cp >= 0x2000 && cp <= 0x27bf) return true; // General punct, arrows, math, box drawing, symbols, dingbats
 	if (cp >= 0x3000 && cp <= 0x30ff) return true; // CJK punct + Hiragana + Katakana
+	if (cp >= 0x3400 && cp <= 0x4dbf) return true; // CJK Extension A
 	if (cp >= 0x4e00 && cp <= 0x9fff) return true; // CJK Unified Ideographs
 	if (cp >= 0xac00 && cp <= 0xd7af) return true; // Hangul
 	if (cp >= 0xff00 && cp <= 0xffef) return true; // Fullwidth forms
+	if (cp >= 0x1f000 && cp <= 0x1faff) return true; // Emoji & supplemental symbols
+	if (cp >= 0x20000 && cp <= 0x323af) return true; // CJK Extensions B-I
 	return false;
 }
 
@@ -272,45 +361,77 @@ export function decodeUtf32(
 	return chunks.join("");
 }
 
-function scoreUtfText(text: string): { ok: boolean; score: number } {
+function scoreUtfText(text: string): { ok: boolean; score: number; highConfidenceCjkOrKanaRatio: number } {
 	let total = 0;
+	let fatalInvalid = 0;
 	let badControl = 0;
 	let reasonable = 0;
+	let highConfidenceCjkOrKana = 0;
 	let score = 0;
 
 	for (const ch of text) {
 		const cp = ch.codePointAt(0)!;
 		total++;
-		if (cp === 0xfffd || isBadControlCodePoint(cp)) {
+		if (cp === 0x00 || cp === 0xfffd) {
+			fatalInvalid++;
+			continue;
+		}
+		if (isBadControlCodePoint(cp)) {
 			badControl++;
+			score -= 6;
+			continue;
+		}
+		if ((cp >= 0xe000 && cp <= 0xf8ff) || (cp >= 0xf900 && cp <= 0xfaff)) {
+			score -= 6;
 			continue;
 		}
 		if (isReasonableTextCodePoint(cp)) {
 			reasonable++;
 		}
-		if (cp === 0x09 || cp === 0x0a || cp === 0x0d || (cp >= 0x20 && cp <= 0x7e)) {
+		if (isAllowedTextControl(cp) || (cp >= 0x20 && cp <= 0x7e)) {
 			score += 2;
 		} else if (COMMON_CJK_SHARED.has(ch) || SIMPLIFIED_DISTINCT.has(ch) || TRADITIONAL_DISTINCT.has(ch)) {
-			score += 3;
+			highConfidenceCjkOrKana++;
+			score += 3.5;
 		} else if (cp >= 0x3040 && cp <= 0x30ff) {
-			score += 3; // Kana
+			highConfidenceCjkOrKana++;
+			score += 3.5; // Kana
 		} else if (cp >= 0xac00 && cp <= 0xd7af) {
-			score += 2; // Hangul
-		} else if (cp >= 0x4e00 && cp <= 0x9fff) {
-			score += 1;
+			if (COMMON_HANGUL.has(ch)) {
+				highConfidenceCjkOrKana++;
+				score += 3;
+			} else {
+				score += 0.5;
+			}
+		} else if ((cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x20000 && cp <= 0x323af)) {
+			score += 0.8;
 		} else if (cp >= 0x3000 && cp <= 0x303f) {
+			highConfidenceCjkOrKana++;
 			score += 2;
 		} else if (cp >= 0xff00 && cp <= 0xff5e) {
+			highConfidenceCjkOrKana++;
 			score += 2;
+		} else if ((cp >= 0x2000 && cp <= 0x27bf) || (cp >= 0x1f000 && cp <= 0x1faff)) {
+			score += 1.5;
 		} else {
-			score -= 2; // Unusual script/PUA/symbols
+			score -= 2;
 		}
 	}
 
-	if (total === 0) return { ok: false, score: -Infinity };
-	if (badControl > 0) return { ok: false, score: -Infinity };
-	if (reasonable / total < 0.85) return { ok: false, score: -Infinity };
-	return { ok: true, score: score / total };
+	if (total === 0 || fatalInvalid > 0) {
+		return { ok: false, score: -Infinity, highConfidenceCjkOrKanaRatio: 0 };
+	}
+	if (!isWithinAllowedControlBudget(badControl, total)) {
+		return { ok: false, score: -Infinity, highConfidenceCjkOrKanaRatio: 0 };
+	}
+	if (reasonable / total < 0.85) {
+		return { ok: false, score: -Infinity, highConfidenceCjkOrKanaRatio: 0 };
+	}
+	return {
+		ok: true,
+		score: score / total,
+		highConfidenceCjkOrKanaRatio: highConfidenceCjkOrKana / total,
+	};
 }
 
 function detectBomlessUtf32(sample: Uint8Array, fileSize: number): "utf-32le" | "utf-32be" | null {
@@ -338,10 +459,16 @@ function detectBomlessUtf32(sample: Uint8Array, fileSize: number): "utf-32le" | 
 	return best?.enc ?? null;
 }
 
-function detectBomlessUtf16(sample: Uint8Array, fileSize: number): "utf-16le" | "utf-16be" | null {
+function detectBomlessUtf16(
+	sample: Uint8Array,
+	fileSize: number,
+	requireHighCjkConfidence = false,
+): { enc: "utf-16le" | "utf-16be"; score: number } | null {
 	if (fileSize < 2 || fileSize % 2 !== 0) return null;
-	const slice = sample.subarray(0, Math.min(sample.length, 4096) & ~1);
+	const sliceLen = Math.min(sample.length, 4096) & ~1;
+	const slice = sample.subarray(0, sliceLen);
 	if (slice.length < 2) return null;
+	const sliceIsPrefix = slice.length < fileSize;
 
 	let evenNuls = 0;
 	let oddNuls = 0;
@@ -351,18 +478,22 @@ function detectBomlessUtf16(sample: Uint8Array, fileSize: number): "utf-16le" | 
 		if (slice[i + 1] === 0x00) oddNuls++;
 	}
 
-	const candidates: Array<{ enc: "utf-16le" | "utf-16be"; nulBias: number }> = [
-		{ enc: "utf-16le", nulBias: (oddNuls - evenNuls) / pairs },
-		{ enc: "utf-16be", nulBias: (evenNuls - oddNuls) / pairs },
+	const candidates: Array<{ enc: "utf-16le" | "utf-16be"; nulBias: number; tieBreak: number }> = [
+		{ enc: "utf-16le", nulBias: (oddNuls - evenNuls) / pairs, tieBreak: 0.05 },
+		{ enc: "utf-16be", nulBias: (evenNuls - oddNuls) / pairs, tieBreak: 0 },
 	];
 
 	let best: { enc: "utf-16le" | "utf-16be"; score: number } | null = null;
 	for (const c of candidates) {
 		try {
-			const text = new TextDecoder(c.enc, { fatal: true, ignoreBOM: true }).decode(slice);
+			// Pass `stream: sliceIsPrefix` so a trailing high surrogate at the 4KB boundary is not falsely rejected.
+			const text = new TextDecoder(c.enc, { fatal: true, ignoreBOM: true }).decode(slice, {
+				stream: sliceIsPrefix,
+			});
 			const res = scoreUtfText(text);
 			if (!res.ok) continue;
-			const totalScore = res.score + c.nulBias * 2;
+			if (requireHighCjkConfidence && res.highConfidenceCjkOrKanaRatio < 0.6) continue;
+			const totalScore = res.score + c.nulBias * 2 + c.tieBreak;
 			if (totalScore > 0.5 && (!best || totalScore > best.score)) {
 				best = { enc: c.enc, score: totalScore };
 			}
@@ -370,11 +501,13 @@ function detectBomlessUtf16(sample: Uint8Array, fileSize: number): "utf-16le" | 
 			// Invalid surrogate sequence
 		}
 	}
-	return best?.enc ?? null;
+	return best;
 }
 
 function scoreLegacyCandidate(enc: LegacyEncoding, text: string): number {
+	let total = 0;
 	let nonAscii = 0;
+	let fatalInvalid = 0;
 	let badControl = 0;
 	let score = 0;
 	let hiragana = 0;
@@ -387,13 +520,19 @@ function scoreLegacyCandidate(enc: LegacyEncoding, text: string): number {
 
 	for (const ch of text) {
 		const cp = ch.codePointAt(0)!;
+		total++;
+		if (cp === 0x00 || cp === 0xfffd) {
+			fatalInvalid++;
+			continue;
+		}
 		if (cp < 0x80) {
 			if (isBadControlCodePoint(cp)) badControl++;
 			continue;
 		}
 		nonAscii++;
-		if (cp === 0xfffd || isBadControlCodePoint(cp)) {
+		if (isBadControlCodePoint(cp)) {
 			badControl++;
+			score -= 6;
 			continue;
 		}
 		// Private Use Area & CJK Compatibility Ideographs are strong Mojibake footprints
@@ -513,7 +652,9 @@ function scoreLegacyCandidate(enc: LegacyEncoding, text: string): number {
 		score -= 2;
 	}
 
-	if (nonAscii === 0 || badControl > 0) return -Infinity;
+	if (nonAscii === 0 || fatalInvalid > 0 || !isWithinAllowedControlBudget(badControl, total)) {
+		return -Infinity;
+	}
 
 	let avg = score / nonAscii;
 
@@ -555,30 +696,34 @@ function scoreLegacyCandidate(enc: LegacyEncoding, text: string): number {
 	return avg + priorityTieBreak[enc];
 }
 
-export function detectNonUtf8Encoding(sample: Uint8Array, fileSize = sample.length): DetectedEncoding | null {
+export function detectNonUtf8Encoding(
+	sample: Uint8Array,
+	fileSize = sample.length,
+	options: { isPrefix?: boolean; skipBom?: boolean } = {},
+): DetectedEncoding | null {
 	if (sample.length === 0) return null;
 
-	// Layer 1: Exact BOM match
-	const bom = detectBom(sample);
-	if (bom) {
-		return bom.encoding === "utf-8" ? null : bom.encoding;
+	// Layer 1: Exact BOM match (only at file offset 0)
+	if (!options.skipBom) {
+		const bom = detectBom(sample);
+		if (bom) {
+			return bom.encoding === "utf-8" ? null : bom.encoding;
+		}
+		if (looksLikeKnownBinary(sample)) return null;
 	}
-
-	// Reject known binary formats before heuristic detection
-	if (looksLikeKnownBinary(sample)) return null;
 
 	// Layer 2: NUL bytes present -> test BOM-less UTF-32 then BOM-less UTF-16
 	if (sample.includes(0x00)) {
 		const utf32 = detectBomlessUtf32(sample, fileSize);
 		if (utf32) return utf32;
-		const utf16 = detectBomlessUtf16(sample, fileSize);
-		if (utf16) return utf16;
+		const utf16 = detectBomlessUtf16(sample, fileSize, false);
+		if (utf16) return utf16.enc;
 		// Otherwise treat as binary (do not garble-decode)
 		return null;
 	}
 
 	// Confirm sample is NOT valid UTF-8 before running legacy heuristics
-	const isPrefix = sample.length < fileSize;
+	const isPrefix = options.isPrefix ?? sample.length < fileSize;
 	try {
 		new TextDecoder("utf-8", { fatal: true }).decode(sample, { stream: isPrefix });
 		return null; // Valid UTF-8
@@ -586,8 +731,8 @@ export function detectNonUtf8Encoding(sample: Uint8Array, fileSize = sample.leng
 		// Confirmed non-UTF-8
 	}
 
-	// Layer 3: Strict-decode + score legacy encodings
-	let best: { enc: LegacyEncoding; score: number } | null = null;
+	// Layer 3: Strict-decode + score legacy encodings (plus pure-CJK BOM-less UTF-16 without 0x00 bytes)
+	let best: { enc: DetectedEncoding; score: number } | null = null;
 	for (const enc of LEGACY_CANDIDATES) {
 		let decoded: string;
 		try {
@@ -601,10 +746,22 @@ export function detectNonUtf8Encoding(sample: Uint8Array, fileSize = sample.leng
 		}
 	}
 
+	// Check BOM-less pure-CJK UTF-16 (where every code unit has non-zero high & low bytes, so no 0x00 appeared)
+	if (fileSize >= 4 && fileSize % 2 === 0 && sample.length % 2 === 0) {
+		const pureUtf16 = detectBomlessUtf16(sample, fileSize, true);
+		if (pureUtf16 && (!best || pureUtf16.score > best.score)) {
+			best = pureUtf16;
+		}
+	}
+
 	return best?.enc ?? null;
 }
 
-export function decodeBufferWithEncoding(buf: Uint8Array, encoding: DetectedEncoding): string {
+export function decodeBufferWithEncoding(
+	buf: Uint8Array,
+	encoding: DetectedEncoding,
+	options: { stream?: boolean } = {},
+): string {
 	if (encoding === "utf-32le") {
 		return decodeUtf32(buf, true, { fatal: false, stripBom: true });
 	}
@@ -613,32 +770,136 @@ export function decodeBufferWithEncoding(buf: Uint8Array, encoding: DetectedEnco
 	}
 	if (encoding === "utf-16le" || encoding === "utf-16be") {
 		const aligned = buf.subarray(0, buf.byteLength & ~1);
-		return new TextDecoder(encoding, { ignoreBOM: false }).decode(aligned);
+		return new TextDecoder(encoding, { ignoreBOM: false }).decode(aligned, { stream: options.stream ?? false });
 	}
-	return new TextDecoder(encoding, { fatal: false }).decode(buf);
+	return new TextDecoder(encoding, { fatal: false }).decode(buf, { stream: options.stream ?? false });
 }
 
-function resolveReadPath(rawPath: string, cwd: string): string {
-	let p = rawPath.trim();
-	if (p.startsWith("@")) p = p.slice(1);
+function normalizeWindowsShellPath(filePath: string): string {
+	if (!filePath.startsWith("/") || filePath.startsWith("//") || filePath.includes("\\")) {
+		return filePath;
+	}
+	const match = filePath.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
+	if (!match) return filePath;
+	const suffix = match[2]?.replaceAll("/", "\\") ?? "";
+	return `${match[1].toUpperCase()}:\\${suffix}`;
+}
+
+function normalizeSinglePath(rawPath: string, cwd: string): string {
+	let p = rawPath;
+	if (process.platform === "win32") {
+		p = normalizeWindowsShellPath(p);
+	}
 	if (p === "~") {
 		p = os.homedir();
-	} else if (p.startsWith("~/") || p.startsWith("~\\")) {
+	} else if (p.startsWith("~/") || (process.platform === "win32" && p.startsWith("~\\"))) {
 		p = path.join(os.homedir(), p.slice(2));
+	} else if (/^file:\/\//i.test(p)) {
+		try {
+			p = fileURLToPath(p);
+		} catch {
+			// Fall back to raw path if file URL is malformed
+		}
 	}
-	return path.isAbsolute(p) ? p : path.resolve(cwd, p);
+	const normCwd = process.platform === "win32" ? normalizeWindowsShellPath(cwd) : cwd;
+	return path.isAbsolute(p) ? path.resolve(p) : path.resolve(normCwd, p);
 }
 
-function formatDecodedLines(decoded: string, offset?: number, limit?: number, stripNul = true): string {
-	let normalized = decoded.replace(/\r\n/g, "\n");
+const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+function buildPathSpellingVariants(filePath: string): string[] {
+	const baseVariants = (s: string): string[] => {
+		const nfd = s.normalize("NFD");
+		return [
+			s,
+			s.replace(/ (AM|PM)\./gi, "\u202F$1."),
+			nfd,
+			s.replace(/'/g, "\u2019"),
+			nfd.replace(/'/g, "\u2019"),
+		];
+	};
+	return [...baseVariants(filePath), ...baseVariants(filePath.replace(UNICODE_SPACES_RE, " "))];
+}
+
+export function resolveReadPath(rawPath: string, cwd: string): string {
+	const trimmed = rawPath.trim();
+	const candidates: string[] = [];
+	const seen = new Set<string>();
+
+	const pushVariants = (input: string) => {
+		for (const variant of buildPathSpellingVariants(input)) {
+			const resolved = normalizeSinglePath(variant, cwd);
+			if (!seen.has(resolved)) {
+				seen.add(resolved);
+				candidates.push(resolved);
+			}
+		}
+	};
+
+	// Try exact path (including `@scope/pkg/...` relative paths!) first
+	pushVariants(trimmed);
+	// Only fall back to stripping a leading `@` mention prefix if `@...` itself does not exist
+	if (trimmed.startsWith("@") && trimmed.length > 1) {
+		pushVariants(trimmed.slice(1));
+	}
+
+	for (const candidate of candidates) {
+		try {
+			lstatSync(candidate);
+			return candidate;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException)?.code;
+			if (code && code !== "ENOENT") {
+				return candidate;
+			}
+		}
+	}
+
+	return candidates[0] ?? normalizeSinglePath(trimmed, cwd);
+}
+
+/**
+ * Slice a UTF-8 string to at most `maxBytes` without splitting a multi-byte UTF-8 character in half.
+ */
+export function sliceUtf8Cleanly(text: string, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	const buf = Buffer.from(text, "utf8");
+	if (buf.length <= maxBytes) return text;
+
+	let end = maxBytes;
+	// If `buf[end]` is a UTF-8 continuation byte (10xxxxxx), walk back to its lead byte and drop the incomplete sequence.
+	if ((buf[end] & 0xc0) === 0x80) {
+		while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+			end--;
+		}
+	}
+	return buf.subarray(0, end).toString("utf8");
+}
+
+interface FormattedReadOutput {
+	body: string;
+	isError: boolean;
+	truncation?: ReadTruncationMetadata;
+}
+
+function formatDecodedLines(
+	decoded: string,
+	offset?: number,
+	limit?: number,
+	stripNul = true,
+	capped = false,
+): FormattedReadOutput {
+	let normalized = decoded.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 	if (stripNul) {
 		normalized = normalized.replace(/\0/g, "");
 	}
-	const allLines = normalized.split("\n");
+
+	const allLines = normalized.length === 0 ? [""] : normalized.split("\n");
 	const totalFileLines =
 		allLines.length > 1 && allLines[allLines.length - 1] === ""
 			? allLines.length - 1
 			: allLines.length;
+	const totalLabel = capped ? `${totalFileLines}+` : `${totalFileLines}`;
 
 	const startLine =
 		typeof offset === "number" && Number.isFinite(offset) && offset > 0
@@ -647,17 +908,32 @@ function formatDecodedLines(decoded: string, offset?: number, limit?: number, st
 	const startLineDisplay = startLine + 1;
 
 	if (startLine >= totalFileLines) {
-		return `[Offset ${offset} is beyond end of file (${totalFileLines} lines total)]`;
+		return {
+			body: `Offset ${offset} is beyond end of file (${totalLabel} lines total)`,
+			isError: true,
+		};
+	}
+
+	if (typeof limit === "number" && Number.isFinite(limit) && Math.floor(limit) <= 0) {
+		return {
+			body: "",
+			isError: false,
+		};
 	}
 
 	const endLimit =
-		typeof limit === "number" && Number.isFinite(limit) && limit >= 0
+		typeof limit === "number" && Number.isFinite(limit) && limit > 0
 			? Math.min(startLine + Math.floor(limit), totalFileLines)
 			: totalFileLines;
+
+	const selectedSlice = allLines.slice(startLine, endLimit);
+	const selectedJoinedBytes = Buffer.byteLength(selectedSlice.join("\n"), "utf8");
+	const selectedLineCount = selectedSlice.length;
 
 	const outLines: string[] = [];
 	let outBytes = 0;
 	let truncatedBy: "lines" | "bytes" | null = null;
+	let lastLinePartial = false;
 
 	for (let i = startLine; i < endLimit; i++) {
 		if (outLines.length >= MAX_LINES) {
@@ -668,7 +944,10 @@ function formatDecodedLines(decoded: string, offset?: number, limit?: number, st
 		const lineBytes = Buffer.byteLength(line, "utf8") + (outLines.length > 0 ? 1 : 0);
 		if (outBytes + lineBytes > MAX_BYTES) {
 			if (outLines.length === 0) {
-				outLines.push(Buffer.from(line, "utf8").subarray(0, MAX_BYTES).toString("utf8"));
+				const sliced = sliceUtf8Cleanly(line, MAX_BYTES);
+				outLines.push(sliced);
+				outBytes = Buffer.byteLength(sliced, "utf8");
+				lastLinePartial = true;
 			}
 			truncatedBy = "bytes";
 			break;
@@ -677,24 +956,118 @@ function formatDecodedLines(decoded: string, offset?: number, limit?: number, st
 		outBytes += lineBytes;
 	}
 
-	const body = outLines.join("\n");
+	const rawContent = outLines.join("\n");
 	if (truncatedBy) {
 		const endDisplay = startLineDisplay + outLines.length - 1;
 		const nextOffset = endDisplay + 1;
 		const suffix =
 			truncatedBy === "lines"
-				? `\n\n[Showing lines ${startLineDisplay}-${endDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`
-				: `\n\n[Showing lines ${startLineDisplay}-${endDisplay} of ${totalFileLines} (${MAX_BYTES / 1024}KB limit). Use offset=${nextOffset} to continue.]`;
-		return body + suffix;
+				? `\n\n[Showing lines ${startLineDisplay}-${endDisplay} of ${totalLabel}. Use offset=${nextOffset} to continue.]`
+				: lastLinePartial
+					? `\n\n[Line ${startLineDisplay} exceeds ${MAX_BYTES / 1024}KB limit; showing clean UTF-8 prefix of line ${startLineDisplay} (${totalLabel} lines total).]`
+					: `\n\n[Showing lines ${startLineDisplay}-${endDisplay} of ${totalLabel} (${MAX_BYTES / 1024}KB limit). Use offset=${nextOffset} to continue.]`;
+		return {
+			body: rawContent + suffix,
+			isError: false,
+			truncation: {
+				truncated: true,
+				truncatedBy,
+				totalLines: selectedLineCount,
+				totalBytes: selectedJoinedBytes,
+				outputLines: outLines.length,
+				outputBytes: Buffer.byteLength(rawContent, "utf8"),
+				lastLinePartial,
+				firstLineExceedsLimit: false,
+				maxLines: MAX_LINES,
+				maxBytes: MAX_BYTES,
+			},
+		};
 	}
 
 	if (endLimit < totalFileLines) {
 		const remaining = totalFileLines - endLimit;
 		const nextOffset = endLimit + 1;
-		return `${body}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
+		return {
+			body: `${rawContent}\n\n[${remaining}${capped ? "+" : ""} more lines in file. Use offset=${nextOffset} to continue.]`,
+			isError: false,
+		};
 	}
 
-	return body;
+	return {
+		body: rawContent,
+		isError: false,
+	};
+}
+
+function isPureAsciiNotNul(buf: Uint8Array): boolean {
+	for (let i = 0; i < buf.length; i++) {
+		const b = buf[i];
+		if (b === 0x00 || b >= 0x80) return false;
+	}
+	return true;
+}
+
+async function readExactRange(
+	handle: Awaited<ReturnType<typeof fsOpen>>,
+	position: number,
+	length: number,
+): Promise<Buffer> {
+	const buf = Buffer.alloc(length);
+	let total = 0;
+	while (total < length) {
+		const res = await handle.read(buf, total, length - total, position + total);
+		if (res.bytesRead === 0) break;
+		total += res.bytesRead;
+	}
+	return total === length ? buf : buf.subarray(0, total);
+}
+
+/**
+ * When the first 16 KiB of a file is pure 7-bit ASCII, scan forward up to `maxScanBytes`
+ * to find the first non-ASCII or NUL byte and return a 16 KiB detection window around it.
+ */
+async function seekFirstNonAsciiWindow(
+	handle: Awaited<ReturnType<typeof fsOpen>>,
+	startOffset: number,
+	fileSize: number,
+): Promise<{ window: Uint8Array; isPrefix: boolean } | null> {
+	const scanLimit = Math.min(fileSize, MAX_DECODE_FILE_BYTES);
+	const chunkBuf = Buffer.alloc(Math.min(ASCII_SCAN_CHUNK_BYTES, Math.max(1, scanLimit - startOffset)));
+	let pos = startOffset;
+
+	while (pos < scanLimit) {
+		const toRead = Math.min(chunkBuf.length, scanLimit - pos);
+		const res = await handle.read(chunkBuf, 0, toRead, pos);
+		if (res.bytesRead === 0) break;
+
+		for (let i = 0; i < res.bytesRead; i++) {
+			const b = chunkBuf[i];
+			if (b === 0x00 || b >= 0x80) {
+				// Align window start to 4 bytes with up to 64 bytes of preceding ASCII context
+				const hitOffset = pos + i;
+				const winStart = Math.max(0, (hitOffset - 64) & ~3);
+				const winLen = Math.min(DETECT_SAMPLE_BYTES, fileSize - winStart);
+				const win = await readExactRange(handle, winStart, winLen);
+				return {
+					window: win,
+					isPrefix: winStart + win.length < fileSize,
+				};
+			}
+		}
+		pos += res.bytesRead;
+	}
+
+	return null;
+}
+
+export interface DecodedFileResult {
+	encoding: DetectedEncoding;
+	/** Display text including optional cap notice and `[pi-read-utf8izer: decoded from ...]` footer. */
+	text: string;
+	/** Clean decoded body without extension footer annotations (safe for programmatic `structuredContent`). */
+	cleanBody: string;
+	isError: boolean;
+	truncation?: ReadTruncationMetadata;
 }
 
 export async function tryDecodeNonUtf8File(
@@ -703,7 +1076,7 @@ export async function tryDecodeNonUtf8File(
 	offset?: number,
 	limit?: number,
 	stripNul = true,
-): Promise<{ encoding: DetectedEncoding; text: string } | null> {
+): Promise<DecodedFileResult | null> {
 	const fullPath = resolveReadPath(rawPath, cwd);
 	const handle = await fsOpen(fullPath, "r");
 	try {
@@ -711,22 +1084,37 @@ export async function tryDecodeNonUtf8File(
 		if (stats.size === 0) return null;
 
 		const sampleLen = Math.min(stats.size, DETECT_SAMPLE_BYTES);
-		const sampleBuf = Buffer.alloc(sampleLen);
-		let sampleRead = 0;
-		while (sampleRead < sampleLen) {
-			const res = await handle.read(sampleBuf, sampleRead, sampleLen - sampleRead, sampleRead);
-			if (res.bytesRead === 0) break;
-			sampleRead += res.bytesRead;
+		const sample = await readExactRange(handle, 0, sampleLen);
+		if (sample.length === 0) return null;
+
+		let encoding = detectNonUtf8Encoding(sample, stats.size, {
+			isPrefix: sample.length < stats.size,
+			skipBom: false,
+		});
+
+		// Fix #2: If the leading 16 KiB was pure ASCII, scan ahead for the first non-ASCII / NUL byte
+		if (
+			!encoding &&
+			stats.size > sample.length &&
+			!detectBom(sample) &&
+			!looksLikeKnownBinary(sample) &&
+			isPureAsciiNotNul(sample)
+		) {
+			const sought = await seekFirstNonAsciiWindow(handle, sample.length, stats.size);
+			if (sought) {
+				encoding = detectNonUtf8Encoding(sought.window, stats.size, {
+					isPrefix: sought.isPrefix,
+					skipBom: true,
+				});
+			}
 		}
 
-		const sample = sampleBuf.subarray(0, sampleRead);
-		const encoding = detectNonUtf8Encoding(sample, stats.size);
 		if (!encoding) return null;
 
-		// Read full file (up to cap), reusing sample if entire file already fits in sampleBuf
+		// Read full file (up to cap), reusing sample if entire file already fits in sample
 		let fileSlice: Uint8Array;
 		let capped = false;
-		if (stats.size <= sampleRead) {
+		if (stats.size <= sample.length) {
 			fileSlice = sample;
 		} else {
 			let readLen = Math.min(stats.size, MAX_DECODE_FILE_BYTES);
@@ -736,23 +1124,33 @@ export async function tryDecodeNonUtf8File(
 			} else if (encoding === "utf-16le" || encoding === "utf-16be") {
 				readLen = readLen & ~1;
 			}
-			const fullBuf = Buffer.alloc(readLen);
-			let totalRead = 0;
-			while (totalRead < readLen) {
-				const res = await handle.read(fullBuf, totalRead, readLen - totalRead, totalRead);
-				if (res.bytesRead === 0) break;
-				totalRead += res.bytesRead;
-			}
-			fileSlice = fullBuf.subarray(0, totalRead);
+			fileSlice = await readExactRange(handle, 0, readLen);
 		}
 
-		const decoded = decodeBufferWithEncoding(fileSlice, encoding);
-		let text = formatDecodedLines(decoded, offset, limit, stripNul);
-		if (capped) {
-			text += `\n\n[pi-read-utf8izer: file exceeded ${MAX_DECODE_FILE_BYTES / (1024 * 1024)}MB decode cap; decoded prefix only.]`;
+		const decoded = decodeBufferWithEncoding(fileSlice, encoding, { stream: capped });
+		const formatted = formatDecodedLines(decoded, offset, limit, stripNul, capped);
+		if (formatted.isError) {
+			return {
+				encoding,
+				text: formatted.body,
+				cleanBody: formatted.body,
+				isError: true,
+			};
 		}
-		text += `\n\n[pi-read-utf8izer: decoded from ${encoding} to UTF-8]`;
-		return { encoding, text };
+
+		let displayText = formatted.body;
+		if (capped) {
+			displayText += `\n\n[pi-read-utf8izer: file exceeded ${MAX_DECODE_FILE_BYTES / (1024 * 1024)}MB decode cap; decoded prefix only.]`;
+		}
+		displayText += `\n\n[pi-read-utf8izer: decoded from ${encoding} to UTF-8]`;
+
+		return {
+			encoding,
+			text: displayText,
+			cleanBody: formatted.body,
+			isError: false,
+			truncation: formatted.truncation,
+		};
 	} catch {
 		return null;
 	} finally {
@@ -765,7 +1163,58 @@ function stripNulFromString(value: string): { value: string; changed: boolean } 
 	return { value: value.replace(/\0/g, ""), changed: true };
 }
 
-function sanitizeMessageInPlace(msg: unknown): boolean {
+/**
+ * Recursively strip U+0000 from strings inside arbitrary JSON-like values (e.g. `toolCall.arguments`
+ * or `structuredContent`), returning `{ value, changed }` without mutating untouched subtrees.
+ */
+function sanitizeStructuredValue(value: unknown, depth = 0): { value: unknown; changed: boolean } {
+	if (depth > 32 || value === null || value === undefined) {
+		return { value, changed: false };
+	}
+	if (typeof value === "string") {
+		return stripNulFromString(value);
+	}
+	if (Array.isArray(value)) {
+		let changed = false;
+		const copy = value.map((item) => {
+			const res = sanitizeStructuredValue(item, depth + 1);
+			if (res.changed) changed = true;
+			return res.value;
+		});
+		return changed ? { value: copy, changed: true } : { value, changed: false };
+	}
+	if (typeof value === "object") {
+		const obj = value as Record<string, unknown>;
+		let changed = false;
+		const next: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(obj)) {
+			const kl = stripNulFromString(k);
+			const vr = sanitizeStructuredValue(v, depth + 1);
+			if (kl.changed || vr.changed) changed = true;
+			next[kl.value] = vr.value;
+		}
+		return changed ? { value: next, changed: true } : { value, changed: false };
+	}
+	return { value, changed: false };
+}
+
+function sanitizeStringField(record: Record<string, unknown>, field: string): boolean {
+	const val = record[field];
+	if (typeof val !== "string") return false;
+	const res = stripNulFromString(val);
+	if (res.changed) {
+		record[field] = res.value;
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Sanitize U+0000 across all Pi `AgentMessage` shapes (`system`, `user`, `assistant`, `toolResult`,
+ * `bashExecution`, `custom`, `branchSummary`, `compactionSummary`) while leaving opaque provider
+ * cryptographic signatures (`textSignature`, `thinkingSignature`, `thoughtSignature`) untouched.
+ */
+export function sanitizeMessageInPlace(msg: unknown): boolean {
 	if (!msg || typeof msg !== "object") return false;
 	const record = msg as Record<string, unknown>;
 	let changed = false;
@@ -780,32 +1229,53 @@ function sanitizeMessageInPlace(msg: unknown): boolean {
 		for (const block of record.content) {
 			if (!block || typeof block !== "object") continue;
 			const b = block as Record<string, unknown>;
-			if (typeof b.text === "string") {
-				const res = stripNulFromString(b.text);
-				if (res.changed) {
-					b.text = res.value;
-					changed = true;
-				}
-			}
-			if (typeof b.thinking === "string") {
-				const res = stripNulFromString(b.thinking);
-				if (res.changed) {
-					b.thinking = res.value;
+			if (b.type === "image") continue; // Base64 image data never needs text stripping
+			if (sanitizeStringField(b, "text")) changed = true;
+			if (sanitizeStringField(b, "thinking")) changed = true;
+			if (b.type === "toolCall" && b.arguments && typeof b.arguments === "object") {
+				const argRes = sanitizeStructuredValue(b.arguments);
+				if (argRes.changed) {
+					b.arguments = argRes.value;
 					changed = true;
 				}
 			}
 		}
 	}
 
-	if (typeof record.reasoning_content === "string") {
-		const res = stripNulFromString(record.reasoning_content);
-		if (res.changed) {
-			record.reasoning_content = res.value;
-			changed = true;
+	// SystemMessage.sections: Record<string, string | null> (includes AGENTS.md / skills / rules)
+	if (record.sections && typeof record.sections === "object" && !Array.isArray(record.sections)) {
+		const sections = record.sections as Record<string, unknown>;
+		for (const [k, v] of Object.entries(sections)) {
+			if (typeof v === "string") {
+				const res = stripNulFromString(v);
+				if (res.changed) {
+					sections[k] = res.value;
+					changed = true;
+				}
+			}
 		}
 	}
+
+	// BashExecutionMessage (`!cmd` in TUI / RPC bash)
+	if (sanitizeStringField(record, "output")) changed = true;
+	if (sanitizeStringField(record, "command")) changed = true;
+
+	// BranchSummaryMessage & CompactionSummaryMessage
+	if (sanitizeStringField(record, "summary")) changed = true;
+
+	// Assistant / legacy fields
+	if (sanitizeStringField(record, "reasoning_content")) changed = true;
+	if (sanitizeStringField(record, "errorMessage")) changed = true;
 
 	return changed;
+}
+
+const ALTERNATING_UTF16_NUL_RE = /(?:[^\0]\0){4,}|(?:\0[^\0]){4,}/;
+
+function looksLikeMisdecodedUtf16Or32Text(text: string): boolean {
+	if (!text.includes("\0")) return false;
+	if (text.includes("\uFFFD\uFFFD")) return true;
+	return ALTERNATING_UTF16_NUL_RE.test(text);
 }
 
 function formatStatusLine(cfg: SanitizerConfig, configPath: string): string {
@@ -933,35 +1403,42 @@ export default function (pi: ExtensionAPI) {
 			if (!cfg.decodeNonUtf8 && !cfg.stripNul) return;
 
 			const content = event.content;
-			if (!Array.isArray(content) || content.length === 0) return;
+			const hasContentArray = Array.isArray(content) && content.length > 0;
 
-			const hasSuspiciousText = content.some(
-				(block) =>
-					block &&
-					block.type === "text" &&
-					typeof block.text === "string" &&
-					(block.text.includes("\0") || block.text.includes("\uFFFD")),
-			);
-			if (!hasSuspiciousText) return;
+			const hasSuspiciousText =
+				hasContentArray &&
+				content.some(
+					(block) =>
+						block &&
+						block.type === "text" &&
+						typeof block.text === "string" &&
+						(block.text.includes("\0") || block.text.includes("\uFFFD")),
+				);
 
 			// For `read`, detect & re-decode non-UTF-8 files cleanly from raw bytes on disk.
 			if (
+				hasSuspiciousText &&
 				cfg.decodeNonUtf8 &&
 				event.toolName === "read" &&
 				!event.isError &&
 				event.input &&
 				typeof event.input === "object"
 			) {
-				const input = event.input as { path?: unknown; offset?: unknown; limit?: unknown };
-				if (typeof input.path === "string" && input.path.trim() !== "") {
+				const input = event.input as { path?: unknown; file_path?: unknown; offset?: unknown; limit?: unknown };
+				const rawPath = typeof input.path === "string" ? input.path : typeof input.file_path === "string" ? input.file_path : "";
+				if (rawPath.trim() !== "") {
 					const offset = typeof input.offset === "number" ? input.offset : undefined;
 					const limit = typeof input.limit === "number" ? input.limit : undefined;
-					const decoded = await tryDecodeNonUtf8File(input.path, ctx.cwd, offset, limit, cfg.stripNul);
+					const decoded = await tryDecodeNonUtf8File(rawPath, ctx.cwd, offset, limit, cfg.stripNul);
 					if (decoded) {
+						const nextDetails = decoded.truncation
+							? { decodedFrom: decoded.encoding, truncation: decoded.truncation }
+							: { decodedFrom: decoded.encoding };
 						return {
 							content: [{ type: "text", text: decoded.text }],
-							details: undefined,
-							structuredContent: decoded.text,
+							details: nextDetails,
+							structuredContent: decoded.cleanBody,
+							isError: decoded.isError,
 						};
 					}
 				}
@@ -969,24 +1446,40 @@ export default function (pi: ExtensionAPI) {
 
 			if (!cfg.stripNul) return;
 
-			// Fallback for all tools (`bash`, `rtk read`, binary output, etc.): strip U+0000.
-			let changed = false;
-			const nextContent = content.map((block) => {
-				if (block && block.type === "text" && typeof block.text === "string" && block.text.includes("\0")) {
-					changed = true;
-					const lookedLikeUtf16Bom = block.text.startsWith("\uFFFD\uFFFD");
-					let cleaned = block.text.replace(/\0/g, "");
-					if (lookedLikeUtf16Bom && event.toolName !== "read") {
-						cleaned +=
-							"\n\n[pi-read-utf8izer: NUL characters removed; output looked like UTF-16 bytes decoded as UTF-8. Use the read tool on the file to decode it cleanly.]";
-					}
-					return { ...block, text: cleaned };
-				}
-				return block;
-			});
+			// Fallback for all tools (`bash`, `rtk read`, MCP tools, binary output, etc.): strip U+0000
+			// from both `content` blocks and `structuredContent` (preserving `structuredContent` on patch).
+			let contentChanged = false;
+			const nextContent = hasContentArray
+				? content.map((block) => {
+						if (block && block.type === "text" && typeof block.text === "string" && block.text.includes("\0")) {
+							contentChanged = true;
+							const looksUtf16Or32 = looksLikeMisdecodedUtf16Or32Text(block.text);
+							let cleaned = block.text.replace(/\0/g, "");
+							if (looksUtf16Or32 && event.toolName !== "read") {
+								cleaned +=
+									"\n\n[pi-read-utf8izer: NUL characters removed; output looked like UTF-16/UTF-32 text decoded as UTF-8. Use the read tool on the file to decode it cleanly.]";
+							}
+							return { ...block, text: cleaned };
+						}
+						return block;
+					})
+				: content;
 
-			if (changed) {
-				return { content: nextContent };
+			const hasStructured = event.structuredContent !== undefined;
+			const structuredRes = hasStructured
+				? sanitizeStructuredValue(event.structuredContent)
+				: { value: undefined, changed: false };
+
+			if (contentChanged || structuredRes.changed) {
+				const patch: Record<string, unknown> = {};
+				if (contentChanged) {
+					patch.content = nextContent;
+				}
+				if (hasStructured) {
+					// Always include structuredContent whenever content changes so runner.js does not delete it
+					patch.structuredContent = structuredRes.value;
+				}
+				return patch;
 			}
 		} catch (err) {
 			// Fail open: never break tool execution.
@@ -994,8 +1487,8 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	// Layer 2: Safety net before every LLM request (also rescues older corrupted sessions).
-	pi.on("context", (event) => {
+	// Layer 2: Final safety net before every LLM request (runs after all `context` handlers and includes `system`).
+	pi.on("context_with_system", (event) => {
 		try {
 			const cfg = loadConfig();
 			if (!cfg.stripNul) return;
@@ -1012,7 +1505,7 @@ export default function (pi: ExtensionAPI) {
 				return { messages: event.messages };
 			}
 		} catch (err) {
-			console.warn("[pi-read-utf8izer] context handler error:", err);
+			console.warn("[pi-read-utf8izer] context_with_system handler error:", err);
 		}
 	});
 }

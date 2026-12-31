@@ -1,7 +1,10 @@
 {
   "name": "pi-read-utf8izer",
-  "version": "0.4.0",
-  "description": "Pi 扩展：零依赖自动检测并转码非 UTF-8 文本（UTF-16/32、GB18030/GBK、Big5、Shift_JIS、EUC-JP/KR、Windows-1252），并清理工具输出与上下文中的 NUL (U+0000) 字符，避免上游 API 报 400 错误。",
+  "version": "0.5.0",
+  "description": "Pi 扩展：零依赖自动检测并转码非 UTF-8 文本（UTF-16/32、GB18030/GBK、Big5、Shift_JIS、EUC-JP/KR、Windows-1252），并清理工具输出与全量上下文消息中的 NUL (U+0000) 字符，避免上游 API 报 400 错误。",
+  "scripts": {
+    "test": "node --test"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/DlayC/pi-read-utf8izer.git"
