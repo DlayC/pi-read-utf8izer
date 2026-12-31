@@ -1,4 +1,4 @@
-// Multi-encoding text decoder & NUL (U+0000) sanitizer extension for Pi (v0.3.1).
+// pi-read-utf8izer: Multi-encoding text decoder & NUL (U+0000) sanitizer extension for Pi (v0.4.0).
 //
 // 1. When `read` hits a non-UTF-8 text file (UTF-32LE/BE, UTF-16LE/BE with or without BOM,
 //    GB18030/GBK/GB2312, Big5, Shift_JIS, EUC-JP, EUC-KR, Windows-1252), detects and
@@ -7,7 +7,7 @@
 //    so NUL characters never enter the session transcript or trigger HTTP 400 errors.
 // 3. As a final safety net in `context`, strips lingering U+0000 from older resumed sessions
 //    right before sending messages to the LLM provider (no-op when clean to preserve cache).
-// 4. Configurable via `~/.pi/agent/utf16-nul-sanitizer.json` and `/nul-sanitizer` slash command.
+// 4. Configurable via `~/.pi/agent/pi-read-utf8izer.json` and `/utf8izer` slash command.
 
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { open as fsOpen } from "node:fs/promises";
@@ -19,7 +19,7 @@ const MAX_LINES = 2000;
 const MAX_BYTES = 50 * 1024;
 const MAX_DECODE_FILE_BYTES = 20 * 1024 * 1024; // 20 MiB cap for whole-file re-decode
 const DETECT_SAMPLE_BYTES = 16 * 1024; // 16 KiB prefix sample for heuristic detection
-const CONFIG_FILE_NAME = "utf16-nul-sanitizer.json";
+const CONFIG_FILE_NAME = "pi-read-utf8izer.json";
 
 export interface SanitizerConfig {
 	decodeNonUtf8: boolean;
@@ -77,7 +77,7 @@ export function loadConfig(forceReload = false, configPath = getConfigPath()): S
 		const msg = err instanceof Error ? err.message : String(err);
 		if (msg !== lastWarnedError) {
 			lastWarnedError = msg;
-			console.warn(`[utf16-nul-sanitizer] Failed to read ${configPath}, using defaults: ${msg}`);
+			console.warn(`[pi-read-utf8izer] Failed to read ${configPath}, using defaults: ${msg}`);
 		}
 		return cachedConfigPath === configPath ? cachedConfig : { ...DEFAULT_CONFIG };
 	}
@@ -749,9 +749,9 @@ export async function tryDecodeNonUtf8File(
 		const decoded = decodeBufferWithEncoding(fileSlice, encoding);
 		let text = formatDecodedLines(decoded, offset, limit, stripNul);
 		if (capped) {
-			text += `\n\n[utf16-nul-sanitizer: file exceeded ${MAX_DECODE_FILE_BYTES / (1024 * 1024)}MB decode cap; decoded prefix only.]`;
+			text += `\n\n[pi-read-utf8izer: file exceeded ${MAX_DECODE_FILE_BYTES / (1024 * 1024)}MB decode cap; decoded prefix only.]`;
 		}
-		text += `\n\n[utf16-nul-sanitizer: decoded from ${encoding} to UTF-8]`;
+		text += `\n\n[pi-read-utf8izer: decoded from ${encoding} to UTF-8]`;
 		return { encoding, text };
 	} catch {
 		return null;
@@ -809,7 +809,7 @@ function sanitizeMessageInPlace(msg: unknown): boolean {
 }
 
 function formatStatusLine(cfg: SanitizerConfig, configPath: string): string {
-	return `utf16-nul-sanitizer: stripNul=${cfg.stripNul ? "ON" : "OFF"}, decodeNonUtf8=${cfg.decodeNonUtf8 ? "ON" : "OFF"} (${configPath})`;
+	return `pi-read-utf8izer: stripNul=${cfg.stripNul ? "ON" : "OFF"}, decodeNonUtf8=${cfg.decodeNonUtf8 ? "ON" : "OFF"} (${configPath})`;
 }
 
 const COMMAND_COMPLETIONS = [
@@ -820,15 +820,15 @@ const COMMAND_COMPLETIONS = [
 	{ value: "decode off", label: "decode off", description: "Disable non-UTF-8 decoding for read" },
 	{ value: "decode toggle", label: "decode toggle", description: "Toggle non-UTF-8 decoding for read" },
 	{ value: "status", label: "status", description: "Show current settings and config file path" },
-	{ value: "reload", label: "reload", description: "Reload config from utf16-nul-sanitizer.json" },
+	{ value: "reload", label: "reload", description: "Reload config from pi-read-utf8izer.json" },
 ];
 
 export default function (pi: ExtensionAPI) {
 	// Prime config on extension load
 	loadConfig(true);
 
-	pi.registerCommand("nul-sanitizer", {
-		description: "Configure NUL (U+0000) stripping and non-UTF-8 decoding (strip on|off|toggle | decode on|off|toggle | status | reload)",
+	pi.registerCommand("utf8izer", {
+		description: "Configure non-UTF-8 decoding and NUL (U+0000) stripping (strip on|off|toggle | decode on|off|toggle | status | reload)",
 		getArgumentCompletions: (argumentPrefix) => {
 			const needle = argumentPrefix.trim().toLowerCase();
 			const filtered = COMMAND_COMPLETIONS.filter((item) => item.value.startsWith(needle));
@@ -852,7 +852,7 @@ export default function (pi: ExtensionAPI) {
 					const optToggleNul = `stripNul: ${current.stripNul ? "ON -> OFF" : "OFF -> ON"} (清理工具输出与上下文中的 NUL U+0000)`;
 					const optToggleDecode = `decodeNonUtf8: ${current.decodeNonUtf8 ? "ON -> OFF" : "OFF -> ON"} (read 自动解码非 UTF-8 文件)`;
 					const optReload = `Reload config (${configPath})`;
-					const choice = await ctx.ui.select("utf16-nul-sanitizer settings", [
+					const choice = await ctx.ui.select("pi-read-utf8izer settings", [
 						optToggleNul,
 						optToggleDecode,
 						optReload,
@@ -920,7 +920,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			notify(
-				"Usage: /nul-sanitizer [strip on|off|toggle | decode on|off|toggle | status | reload]",
+				"Usage: /utf8izer [strip on|off|toggle | decode on|off|toggle | status | reload]",
 				"warning",
 			);
 		},
@@ -978,7 +978,7 @@ export default function (pi: ExtensionAPI) {
 					let cleaned = block.text.replace(/\0/g, "");
 					if (lookedLikeUtf16Bom && event.toolName !== "read") {
 						cleaned +=
-							"\n\n[utf16-nul-sanitizer: NUL characters removed; output looked like UTF-16 bytes decoded as UTF-8. Use the read tool on the file to decode it cleanly.]";
+							"\n\n[pi-read-utf8izer: NUL characters removed; output looked like UTF-16 bytes decoded as UTF-8. Use the read tool on the file to decode it cleanly.]";
 					}
 					return { ...block, text: cleaned };
 				}
@@ -990,7 +990,7 @@ export default function (pi: ExtensionAPI) {
 			}
 		} catch (err) {
 			// Fail open: never break tool execution.
-			console.warn("[utf16-nul-sanitizer] tool_result handler error:", err);
+			console.warn("[pi-read-utf8izer] tool_result handler error:", err);
 		}
 	});
 
@@ -1012,7 +1012,7 @@ export default function (pi: ExtensionAPI) {
 				return { messages: event.messages };
 			}
 		} catch (err) {
-			console.warn("[utf16-nul-sanitizer] context handler error:", err);
+			console.warn("[pi-read-utf8izer] context handler error:", err);
 		}
 	});
 }

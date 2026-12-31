@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 - 2026-12-31
+
+- Renamed package, extension file, config file, and slash command to align with repository name `pi-read-utf8izer`:
+  - Extension: `extensions/pi-read-utf8izer.ts`
+  - Config: `~/.pi/agent/pi-read-utf8izer.json`
+  - Command: `/utf8izer` (`strip on|off|toggle`, `decode on|off|toggle`, `status`, `reload`)
+
 ## 0.3.1 - 2026-12-31
 
 - Renamed `/nul-sanitizer on|off|toggle` subcommands to `/nul-sanitizer strip on|off|toggle` for clear symmetry with `/nul-sanitizer decode on|off|toggle`.
