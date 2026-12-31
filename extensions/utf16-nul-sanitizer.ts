@@ -1,4 +1,4 @@
-// Multi-encoding text decoder & NUL (U+0000) sanitizer extension for Pi (v0.2.0).
+// Multi-encoding text decoder & NUL (U+0000) sanitizer extension for Pi (v0.3.0).
 //
 // 1. When `read` hits a non-UTF-8 text file (UTF-32LE/BE, UTF-16LE/BE with or without BOM,
 //    GB18030/GBK/GB2312, Big5, Shift_JIS, EUC-JP, EUC-KR, Windows-1252), detects and
@@ -7,7 +7,9 @@
 //    so NUL characters never enter the session transcript or trigger HTTP 400 errors.
 // 3. As a final safety net in `context`, strips lingering U+0000 from older resumed sessions
 //    right before sending messages to the LLM provider (no-op when clean to preserve cache).
+// 4. Configurable via `~/.pi/agent/utf16-nul-sanitizer.json` and `/nul-sanitizer` slash command.
 
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { open as fsOpen } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +19,81 @@ const MAX_LINES = 2000;
 const MAX_BYTES = 50 * 1024;
 const MAX_DECODE_FILE_BYTES = 20 * 1024 * 1024; // 20 MiB cap for whole-file re-decode
 const DETECT_SAMPLE_BYTES = 16 * 1024; // 16 KiB prefix sample for heuristic detection
+const CONFIG_FILE_NAME = "utf16-nul-sanitizer.json";
+
+export interface SanitizerConfig {
+	decodeNonUtf8: boolean;
+	stripNul: boolean;
+}
+
+const DEFAULT_CONFIG: SanitizerConfig = {
+	decodeNonUtf8: true,
+	stripNul: true,
+};
+
+export function getConfigPath(): string {
+	const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
+	return path.join(agentDir, CONFIG_FILE_NAME);
+}
+
+let cachedConfigPath = "";
+let cachedConfigMtime = -1;
+let cachedConfig: SanitizerConfig = { ...DEFAULT_CONFIG };
+let lastWarnedError = "";
+
+function normalizeConfig(raw: unknown): SanitizerConfig {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		return { ...DEFAULT_CONFIG };
+	}
+	const obj = raw as Record<string, unknown>;
+	return {
+		decodeNonUtf8: typeof obj.decodeNonUtf8 === "boolean" ? obj.decodeNonUtf8 : DEFAULT_CONFIG.decodeNonUtf8,
+		stripNul: typeof obj.stripNul === "boolean" ? obj.stripNul : DEFAULT_CONFIG.stripNul,
+	};
+}
+
+export function loadConfig(forceReload = false, configPath = getConfigPath()): SanitizerConfig {
+	try {
+		const stats = statSync(configPath);
+		if (!forceReload && cachedConfigPath === configPath && cachedConfigMtime === stats.mtimeMs) {
+			return cachedConfig;
+		}
+		const rawText = readFileSync(configPath, "utf8");
+		const parsed = JSON.parse(rawText);
+		cachedConfig = normalizeConfig(parsed);
+		cachedConfigPath = configPath;
+		cachedConfigMtime = stats.mtimeMs;
+		lastWarnedError = "";
+		return cachedConfig;
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException)?.code;
+		if (code === "ENOENT") {
+			cachedConfig = { ...DEFAULT_CONFIG };
+			cachedConfigPath = configPath;
+			cachedConfigMtime = -1;
+			lastWarnedError = "";
+			return cachedConfig;
+		}
+		const msg = err instanceof Error ? err.message : String(err);
+		if (msg !== lastWarnedError) {
+			lastWarnedError = msg;
+			console.warn(`[utf16-nul-sanitizer] Failed to read ${configPath}, using defaults: ${msg}`);
+		}
+		return cachedConfigPath === configPath ? cachedConfig : { ...DEFAULT_CONFIG };
+	}
+}
+
+export function saveConfig(config: SanitizerConfig, configPath = getConfigPath()): SanitizerConfig {
+	const normalized = normalizeConfig(config);
+	mkdirSync(path.dirname(configPath), { recursive: true });
+	writeFileSync(configPath, `${JSON.stringify(normalized, null, 2)}\n`, "utf8");
+	const stats = statSync(configPath);
+	cachedConfig = normalized;
+	cachedConfigPath = configPath;
+	cachedConfigMtime = stats.mtimeMs;
+	lastWarnedError = "";
+	return normalized;
+}
 
 export type DetectedEncoding =
 	| "utf-32le"
@@ -552,8 +629,11 @@ function resolveReadPath(rawPath: string, cwd: string): string {
 	return path.isAbsolute(p) ? p : path.resolve(cwd, p);
 }
 
-function formatDecodedLines(decoded: string, offset?: number, limit?: number): string {
-	const normalized = decoded.replace(/\r\n/g, "\n").replace(/\0/g, "");
+function formatDecodedLines(decoded: string, offset?: number, limit?: number, stripNul = true): string {
+	let normalized = decoded.replace(/\r\n/g, "\n");
+	if (stripNul) {
+		normalized = normalized.replace(/\0/g, "");
+	}
 	const allLines = normalized.split("\n");
 	const totalFileLines =
 		allLines.length > 1 && allLines[allLines.length - 1] === ""
@@ -622,6 +702,7 @@ export async function tryDecodeNonUtf8File(
 	cwd: string,
 	offset?: number,
 	limit?: number,
+	stripNul = true,
 ): Promise<{ encoding: DetectedEncoding; text: string } | null> {
 	const fullPath = resolveReadPath(rawPath, cwd);
 	const handle = await fsOpen(fullPath, "r");
@@ -666,7 +747,7 @@ export async function tryDecodeNonUtf8File(
 		}
 
 		const decoded = decodeBufferWithEncoding(fileSlice, encoding);
-		let text = formatDecodedLines(decoded, offset, limit);
+		let text = formatDecodedLines(decoded, offset, limit, stripNul);
 		if (capped) {
 			text += `\n\n[utf16-nul-sanitizer: file exceeded ${MAX_DECODE_FILE_BYTES / (1024 * 1024)}MB decode cap; decoded prefix only.]`;
 		}
@@ -727,10 +808,128 @@ function sanitizeMessageInPlace(msg: unknown): boolean {
 	return changed;
 }
 
+function formatStatusLine(cfg: SanitizerConfig, configPath: string): string {
+	return `utf16-nul-sanitizer: stripNul=${cfg.stripNul ? "ON" : "OFF"}, decodeNonUtf8=${cfg.decodeNonUtf8 ? "ON" : "OFF"} (${configPath})`;
+}
+
+const COMMAND_COMPLETIONS = [
+	{ value: "on", label: "on", description: "Enable NUL (U+0000) stripping for tool results & context" },
+	{ value: "off", label: "off", description: "Disable NUL (U+0000) stripping for tool results & context" },
+	{ value: "toggle", label: "toggle", description: "Toggle NUL (U+0000) stripping on/off" },
+	{ value: "status", label: "status", description: "Show current settings and config file path" },
+	{ value: "reload", label: "reload", description: "Reload config from utf16-nul-sanitizer.json" },
+	{ value: "decode on", label: "decode on", description: "Enable non-UTF-8 decoding for read" },
+	{ value: "decode off", label: "decode off", description: "Disable non-UTF-8 decoding for read" },
+	{ value: "decode toggle", label: "decode toggle", description: "Toggle non-UTF-8 decoding for read" },
+];
+
 export default function (pi: ExtensionAPI) {
+	// Prime config on extension load
+	loadConfig(true);
+
+	pi.registerCommand("nul-sanitizer", {
+		description: "Configure NUL (U+0000) stripping and non-UTF-8 decoding (on|off|toggle|status|reload|decode on|off|toggle)",
+		getArgumentCompletions: (argumentPrefix) => {
+			const needle = argumentPrefix.trim().toLowerCase();
+			const filtered = COMMAND_COMPLETIONS.filter((item) => item.value.startsWith(needle));
+			return filtered.length > 0 ? filtered : null;
+		},
+		handler: async (args, ctx) => {
+			const configPath = getConfigPath();
+			const current = loadConfig(true, configPath);
+			const tokens = args.trim().toLowerCase().split(/\s+/).filter(Boolean);
+
+			const notify = (msg: string, level: "info" | "warning" | "error" = "info") => {
+				if (ctx.hasUI) {
+					ctx.ui.notify(msg, level);
+				} else {
+					console.log(msg);
+				}
+			};
+
+			if (tokens.length === 0) {
+				if (ctx.hasUI) {
+					const optToggleNul = `stripNul: ${current.stripNul ? "ON -> OFF" : "OFF -> ON"} (清理工具输出与上下文中的 NUL U+0000)`;
+					const optToggleDecode = `decodeNonUtf8: ${current.decodeNonUtf8 ? "ON -> OFF" : "OFF -> ON"} (read 自动解码非 UTF-8 文件)`;
+					const optReload = `Reload config (${configPath})`;
+					const choice = await ctx.ui.select("utf16-nul-sanitizer settings", [
+						optToggleNul,
+						optToggleDecode,
+						optReload,
+					]);
+					if (!choice) return;
+					if (choice === optToggleNul) {
+						const next = saveConfig({ ...current, stripNul: !current.stripNul }, configPath);
+						notify(`Saved: ${formatStatusLine(next, configPath)}`);
+					} else if (choice === optToggleDecode) {
+						const next = saveConfig({ ...current, decodeNonUtf8: !current.decodeNonUtf8 }, configPath);
+						notify(`Saved: ${formatStatusLine(next, configPath)}`);
+					} else if (choice === optReload) {
+						const reloaded = loadConfig(true, configPath);
+						notify(`Reloaded: ${formatStatusLine(reloaded, configPath)}`);
+					}
+					return;
+				}
+				notify(formatStatusLine(current, configPath));
+				return;
+			}
+
+			const [cmd, sub] = tokens;
+			if (cmd === "status") {
+				notify(formatStatusLine(current, configPath));
+				return;
+			}
+			if (cmd === "reload") {
+				const reloaded = loadConfig(true, configPath);
+				notify(`Reloaded: ${formatStatusLine(reloaded, configPath)}`);
+				return;
+			}
+			if (cmd === "on" || cmd === "enable" || cmd === "true") {
+				const next = saveConfig({ ...current, stripNul: true }, configPath);
+				notify(`Saved: ${formatStatusLine(next, configPath)}`);
+				return;
+			}
+			if (cmd === "off" || cmd === "disable" || cmd === "false") {
+				const next = saveConfig({ ...current, stripNul: false }, configPath);
+				notify(`Saved: ${formatStatusLine(next, configPath)}`);
+				return;
+			}
+			if (cmd === "toggle") {
+				const next = saveConfig({ ...current, stripNul: !current.stripNul }, configPath);
+				notify(`Saved: ${formatStatusLine(next, configPath)}`);
+				return;
+			}
+			if (cmd === "decode") {
+				if (sub === "on" || sub === "enable" || sub === "true") {
+					const next = saveConfig({ ...current, decodeNonUtf8: true }, configPath);
+					notify(`Saved: ${formatStatusLine(next, configPath)}`);
+					return;
+				}
+				if (sub === "off" || sub === "disable" || sub === "false") {
+					const next = saveConfig({ ...current, decodeNonUtf8: false }, configPath);
+					notify(`Saved: ${formatStatusLine(next, configPath)}`);
+					return;
+				}
+				if (sub === "toggle") {
+					const next = saveConfig({ ...current, decodeNonUtf8: !current.decodeNonUtf8 }, configPath);
+					notify(`Saved: ${formatStatusLine(next, configPath)}`);
+					return;
+				}
+			}
+
+			notify(
+				"Usage: /nul-sanitizer [on|off|toggle|status|reload|decode on|decode off|decode toggle]",
+				"warning",
+			);
+		},
+	});
+
 	// Layer 1: Clean tool outputs as soon as they are produced.
 	pi.on("tool_result", async (event, ctx) => {
 		try {
+			const cfg = loadConfig();
+			if (!cfg.decodeNonUtf8 && !cfg.stripNul) return;
+
 			const content = event.content;
 			if (!Array.isArray(content) || content.length === 0) return;
 
@@ -745,6 +944,7 @@ export default function (pi: ExtensionAPI) {
 
 			// For `read`, detect & re-decode non-UTF-8 files cleanly from raw bytes on disk.
 			if (
+				cfg.decodeNonUtf8 &&
 				event.toolName === "read" &&
 				!event.isError &&
 				event.input &&
@@ -754,7 +954,7 @@ export default function (pi: ExtensionAPI) {
 				if (typeof input.path === "string" && input.path.trim() !== "") {
 					const offset = typeof input.offset === "number" ? input.offset : undefined;
 					const limit = typeof input.limit === "number" ? input.limit : undefined;
-					const decoded = await tryDecodeNonUtf8File(input.path, ctx.cwd, offset, limit);
+					const decoded = await tryDecodeNonUtf8File(input.path, ctx.cwd, offset, limit, cfg.stripNul);
 					if (decoded) {
 						return {
 							content: [{ type: "text", text: decoded.text }],
@@ -764,6 +964,8 @@ export default function (pi: ExtensionAPI) {
 					}
 				}
 			}
+
+			if (!cfg.stripNul) return;
 
 			// Fallback for all tools (`bash`, `rtk read`, binary output, etc.): strip U+0000.
 			let changed = false;
@@ -793,6 +995,8 @@ export default function (pi: ExtensionAPI) {
 	// Layer 2: Safety net before every LLM request (also rescues older corrupted sessions).
 	pi.on("context", (event) => {
 		try {
+			const cfg = loadConfig();
+			if (!cfg.stripNul) return;
 			if (!Array.isArray(event.messages)) return;
 			let changed = false;
 			for (const msg of event.messages) {

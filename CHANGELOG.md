@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 - 2026-12-31
+
+- Added persistent configuration file `~/.pi/agent/utf16-nul-sanitizer.json` (respects `PI_CODING_AGENT_DIR`, hot-reloads on file modification) with independent toggles:
+  - `stripNul` (default `true`): independently enable/disable NUL (`U+0000`) stripping across `tool_result` and `context`.
+  - `decodeNonUtf8` (default `true`): independently enable/disable non-UTF-8 file decoding for `read`.
+- Added `/nul-sanitizer` slash command with interactive menu and argument completions (`on`, `off`, `toggle`, `status`, `reload`, `decode on|off|toggle`).
+
 ## 0.2.0 - 2026-12-31
 
 - Added zero-dependency multi-encoding detection and decoding for `read`:
