@@ -1,4 +1,4 @@
-// Multi-encoding text decoder & NUL (U+0000) sanitizer extension for Pi (v0.3.0).
+// Multi-encoding text decoder & NUL (U+0000) sanitizer extension for Pi (v0.3.1).
 //
 // 1. When `read` hits a non-UTF-8 text file (UTF-32LE/BE, UTF-16LE/BE with or without BOM,
 //    GB18030/GBK/GB2312, Big5, Shift_JIS, EUC-JP, EUC-KR, Windows-1252), detects and
@@ -813,14 +813,14 @@ function formatStatusLine(cfg: SanitizerConfig, configPath: string): string {
 }
 
 const COMMAND_COMPLETIONS = [
-	{ value: "on", label: "on", description: "Enable NUL (U+0000) stripping for tool results & context" },
-	{ value: "off", label: "off", description: "Disable NUL (U+0000) stripping for tool results & context" },
-	{ value: "toggle", label: "toggle", description: "Toggle NUL (U+0000) stripping on/off" },
-	{ value: "status", label: "status", description: "Show current settings and config file path" },
-	{ value: "reload", label: "reload", description: "Reload config from utf16-nul-sanitizer.json" },
+	{ value: "strip on", label: "strip on", description: "Enable NUL (U+0000) stripping for tool results & context" },
+	{ value: "strip off", label: "strip off", description: "Disable NUL (U+0000) stripping for tool results & context" },
+	{ value: "strip toggle", label: "strip toggle", description: "Toggle NUL (U+0000) stripping on/off" },
 	{ value: "decode on", label: "decode on", description: "Enable non-UTF-8 decoding for read" },
 	{ value: "decode off", label: "decode off", description: "Disable non-UTF-8 decoding for read" },
 	{ value: "decode toggle", label: "decode toggle", description: "Toggle non-UTF-8 decoding for read" },
+	{ value: "status", label: "status", description: "Show current settings and config file path" },
+	{ value: "reload", label: "reload", description: "Reload config from utf16-nul-sanitizer.json" },
 ];
 
 export default function (pi: ExtensionAPI) {
@@ -828,7 +828,7 @@ export default function (pi: ExtensionAPI) {
 	loadConfig(true);
 
 	pi.registerCommand("nul-sanitizer", {
-		description: "Configure NUL (U+0000) stripping and non-UTF-8 decoding (on|off|toggle|status|reload|decode on|off|toggle)",
+		description: "Configure NUL (U+0000) stripping and non-UTF-8 decoding (strip on|off|toggle | decode on|off|toggle | status | reload)",
 		getArgumentCompletions: (argumentPrefix) => {
 			const needle = argumentPrefix.trim().toLowerCase();
 			const filtered = COMMAND_COMPLETIONS.filter((item) => item.value.startsWith(needle));
@@ -884,20 +884,22 @@ export default function (pi: ExtensionAPI) {
 				notify(`Reloaded: ${formatStatusLine(reloaded, configPath)}`);
 				return;
 			}
-			if (cmd === "on" || cmd === "enable" || cmd === "true") {
-				const next = saveConfig({ ...current, stripNul: true }, configPath);
-				notify(`Saved: ${formatStatusLine(next, configPath)}`);
-				return;
-			}
-			if (cmd === "off" || cmd === "disable" || cmd === "false") {
-				const next = saveConfig({ ...current, stripNul: false }, configPath);
-				notify(`Saved: ${formatStatusLine(next, configPath)}`);
-				return;
-			}
-			if (cmd === "toggle") {
-				const next = saveConfig({ ...current, stripNul: !current.stripNul }, configPath);
-				notify(`Saved: ${formatStatusLine(next, configPath)}`);
-				return;
+			if (cmd === "strip") {
+				if (sub === "on" || sub === "enable" || sub === "true") {
+					const next = saveConfig({ ...current, stripNul: true }, configPath);
+					notify(`Saved: ${formatStatusLine(next, configPath)}`);
+					return;
+				}
+				if (sub === "off" || sub === "disable" || sub === "false") {
+					const next = saveConfig({ ...current, stripNul: false }, configPath);
+					notify(`Saved: ${formatStatusLine(next, configPath)}`);
+					return;
+				}
+				if (sub === "toggle") {
+					const next = saveConfig({ ...current, stripNul: !current.stripNul }, configPath);
+					notify(`Saved: ${formatStatusLine(next, configPath)}`);
+					return;
+				}
 			}
 			if (cmd === "decode") {
 				if (sub === "on" || sub === "enable" || sub === "true") {
@@ -918,7 +920,7 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			notify(
-				"Usage: /nul-sanitizer [on|off|toggle|status|reload|decode on|decode off|decode toggle]",
+				"Usage: /nul-sanitizer [strip on|off|toggle | decode on|off|toggle | status | reload]",
 				"warning",
 			);
 		},

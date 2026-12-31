@@ -1,6 +1,6 @@
 {
   "name": "utf16-nul-sanitizer",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Pi 扩展：零依赖自动检测并转码非 UTF-8 文本（UTF-16/32、GB18030/GBK、Big5、Shift_JIS、EUC-JP/KR、Windows-1252），并清理工具输出与上下文中的 NUL (U+0000) 字符，避免上游 API 报 400 错误。",
   "repository": {
     "type": "git",

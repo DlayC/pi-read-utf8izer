@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 - 2026-12-31
+
+- Renamed `/nul-sanitizer on|off|toggle` subcommands to `/nul-sanitizer strip on|off|toggle` for clear symmetry with `/nul-sanitizer decode on|off|toggle`.
+
 ## 0.3.0 - 2026-12-31
 
 - Added persistent configuration file `~/.pi/agent/utf16-nul-sanitizer.json` (respects `PI_CODING_AGENT_DIR`, hot-reloads on file modification) with independent toggles:

@@ -38,9 +38,7 @@
 ### 斜杠命令（带 Tab 补全，修改后自动写入配置文件）
 
 - `/nul-sanitizer` — 打开交互式开关菜单（无 UI 模式下输出当前状态）
-- `/nul-sanitizer on` — 开启 NUL (`U+0000`) 清理
-- `/nul-sanitizer off` — 关闭 NUL (`U+0000`) 清理
-- `/nul-sanitizer toggle` — 切换 NUL (`U+0000`) 清理开关
+- `/nul-sanitizer strip on|off|toggle` — 单独开启/关闭/切换 NUL (`U+0000`) 清理
 - `/nul-sanitizer decode on|off|toggle` — 单独开启/关闭/切换 `read` 非 UTF-8 解码
 - `/nul-sanitizer status` — 查看当前开关状态与配置文件路径
 - `/nul-sanitizer reload` — 立即从磁盘重载配置文件
