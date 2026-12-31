@@ -1,0 +1,22 @@
+{
+  "name": "utf16-nul-sanitizer",
+  "version": "0.1.0",
+  "description": "Pi 扩展：自动将 read 读取的 UTF-16LE/BE 文件转码为 UTF-8，并清理工具输出与上下文中的 NUL (U+0000) 字符，避免上游 API 报 400 错误。",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DlayC/utf16-nul-sanitizer.git"
+  },
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/utf16-nul-sanitizer.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
